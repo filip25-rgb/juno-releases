@@ -1,0 +1,62 @@
+name: Upload previous installers
+on:
+  workflow_dispatch:
+    inputs:
+      staging_ref:
+        description: Branch in filip25-rgb/Juno that holds .release-staging/archive
+        required: true
+      product:
+        description: electron or tauri
+        required: true
+permissions:
+  contents: write
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out staged installers from the private repo
+        env:
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          STAGING_REF: ${{ inputs.staging_ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SOURCE_DEPLOY_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          git clone --depth 1 --filter=blob:none --sparse --branch "$STAGING_REF" git@github.com:filip25-rgb/Juno.git source
+          git -C source sparse-checkout set .release-staging/archive
+          find source/.release-staging/archive -maxdepth 3 -type f -printf '%P %s\n' | sort
+      - name: Upload installers to the rolling release
+        shell: bash
+        env:
+          PRODUCT: ${{ inputs.product }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          SRC="source/.release-staging/archive/$PRODUCT"
+          WORK="$RUNNER_TEMP/upload"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+          [ -d "$SRC" ] || { echo "Missing $SRC"; exit 1; }
+          cp "$SRC"/checksums.txt "$WORK/"
+          for first in "$SRC"/*.part-00; do
+            base="$(basename "$first" .part-00)"
+            cat "$SRC/$base".part-* > "$WORK/$base"
+          done
+          (cd "$WORK" && sha256sum -c checksums.txt)
+
+          if [ "$PRODUCT" = "electron" ]; then TAG=electron-latest; else TAG=tauri-preview; fi
+
+          for exe in "$WORK"/*.exe; do
+            name="$(basename "$exe")"
+            gh release upload "$TAG" "$exe" --repo "$GITHUB_REPOSITORY" --clobber
+            remote="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq ".assets[] | select(.name == \"$name\") | .size")"
+            local_size="$(stat -c%s "$exe")"
+            [ "$remote" = "$local_size" ] || { echo "Size mismatch for $name: $remote vs $local_size"; exit 1; }
+            echo "Uploaded $TAG: $name ($local_size bytes)"
+          done
+
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"' | sort
