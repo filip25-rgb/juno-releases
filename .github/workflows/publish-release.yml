@@ -41,6 +41,7 @@ jobs:
           TAURI_VERSION: ${{ inputs.tauri_version }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
           STAGE="source/.release-staging"
           WORK="$RUNNER_TEMP/upload"
           rm -rf "$WORK"
@@ -51,7 +52,7 @@ jobs:
             local src="$STAGE/$feed"
             [ -d "$src" ] || { echo "Missing $src"; exit 1; }
             local dir="$WORK/$feed"
-            cp "$src"/*.yml "$src/checksums.txt" "$dir/"
+            cp "$src"/*.yml "$src"/*.blockmap "$src/checksums.txt" "$dir/"
             local first base
             for first in "$src"/*.part-00; do
               base="$(basename "$first" .part-00)"
