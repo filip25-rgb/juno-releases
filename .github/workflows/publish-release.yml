@@ -1,0 +1,94 @@
+name: Publish update feed assets
+on:
+  workflow_dispatch:
+    inputs:
+      staging_ref:
+        description: Branch in filip25-rgb/Juno that holds .release-staging
+        required: true
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out staged release files from the private repo
+        env:
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          STAGING_REF: ${{ inputs.staging_ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SOURCE_DEPLOY_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          git clone --depth 1 --filter=blob:none --sparse --branch "$STAGING_REF" git@github.com:filip25-rgb/Juno.git source
+          git -C source sparse-checkout set .release-staging
+          find source/.release-staging -maxdepth 3 -type f -printf '%P %s\n' | sort
+      - name: Upload release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          STAGE="source/.release-staging"
+          WORK="$RUNNER_TEMP/upload"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/electron" "$WORK/tauri"
+
+          publish_feed() {
+            local feed="$1" version="$2" tag="$3" prerelease="$4" make_latest="$5"
+            local src="$STAGE/$feed"
+            [ -d "$src" ] || { echo "Missing $src"; exit 1; }
+            local dir="$WORK/$feed"
+            cp "$src"/*.yml "$src"/*.blockmap "$src/checksums.txt" "$dir/"
+            local first base
+            for first in "$src"/*.part-00; do
+              base="$(basename "$first" .part-00)"
+              cat "$src/$base".part-* > "$dir/$base"
+            done
+            (cd "$dir" && sha256sum -c checksums.txt)
+
+            local installer
+            installer="$(basename "$(ls "$dir"/Juno*Setup-"$version".exe)")"
+
+            local rid
+            rid="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .id)"
+            [ -n "$rid" ] || { echo "Missing release $tag"; exit 1; }
+
+            # Upload the installer and blockmap first; older installers and blockmaps stay.
+            gh release upload "$tag" "$dir/$installer" --repo "$GITHUB_REPOSITORY" --clobber
+            if [ -f "$dir/$installer.blockmap" ]; then
+              gh release upload "$tag" "$dir/$installer.blockmap" --repo "$GITHUB_REPOSITORY" --clobber
+            fi
+
+            # latest.yml goes last so apps never see a manifest before its files exist.
+            gh release upload "$tag" "$dir/latest.yml" --repo "$GITHUB_REPOSITORY" --clobber
+
+            # Release notes come from site-src/releases.json; flags follow the product feed rules.
+            jq -n --rawfile body "$STAGE/notes/$feed.txt" --argjson prerelease "$prerelease" --arg make_latest "$make_latest" \
+              '{body: $body, prerelease: $prerelease, make_latest: $make_latest}' > "$WORK/patch.json"
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$rid" --input "$WORK/patch.json" > /dev/null
+
+            local remote local_size
+            remote="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq ".assets[] | select(.name == \"$installer\") | .size")"
+            local_size="$(stat -c%s "$dir/$installer")"
+            [ "$remote" = "$local_size" ] || { echo "Installer size mismatch: $remote vs $local_size"; exit 1; }
+
+            local base_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
+            local attempt
+            for attempt in 1 2 3 4 5 6 7 8 9 10; do
+              if curl -fsSL "$base_url/latest.yml?noCache=$(date +%s)" -o "$WORK/served.yml" && cmp -s "$dir/latest.yml" "$WORK/served.yml"; then
+                break
+              fi
+              if [ "$attempt" = "10" ]; then
+                echo "latest.yml public check failed"
+                exit 1
+              fi
+              sleep 3
+            done
+            echo "Published $tag: $installer ($local_size bytes; manifest and notes updated)"
+          }
+
+          publish_feed electron 1.1.9 electron-latest false true
+          publish_feed tauri 0.1.8 tauri-preview true false
