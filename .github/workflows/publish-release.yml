@@ -65,39 +65,41 @@ jobs:
             if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               local create_args=(--repo "$GITHUB_REPOSITORY" --title "$title" --notes "$body" --target main)
               if [ "$prerelease" = "true" ]; then
-                create_args+=(--prerelease --latest=false)
+                create_args+=(--prerelease)
               else
                 create_args+=(--latest)
               fi
               gh release create "$tag" "${create_args[@]}"
             fi
 
-            local name
-            for name in "$installer" "$installer.blockmap" latest.yml; do
-              gh release delete-asset "$tag" "$name" --repo "$GITHUB_REPOSITORY" --yes >/dev/null 2>&1 || true
-            done
-
-            gh release upload "$tag" "$dir/$installer" --repo "$GITHUB_REPOSITORY"
+            gh release upload "$tag" "$dir/$installer" --repo "$GITHUB_REPOSITORY" --clobber
             if [ -f "$dir/$installer.blockmap" ]; then
-              gh release upload "$tag" "$dir/$installer.blockmap" --repo "$GITHUB_REPOSITORY"
+              gh release upload "$tag" "$dir/$installer.blockmap" --repo "$GITHUB_REPOSITORY" --clobber
             fi
 
-            while IFS= read -r name; do
+            local id name
+            while IFS=$'\t' read -r id name; do
+              [ -n "$id" ] || continue
               [ "$name" = "$installer" ] && continue
               if [ "$feed" = "electron" ] && [[ "$name" =~ ^Juno-Setup-.*\.exe$ ]]; then
-                gh release delete-asset "$tag" "$name" --repo "$GITHUB_REPOSITORY" --yes || true
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
               fi
               if [ "$feed" = "tauri" ] && [[ "$name" =~ ^Juno-Tauri-Setup-.*\.exe$ ]]; then
-                gh release delete-asset "$tag" "$name" --repo "$GITHUB_REPOSITORY" --yes || true
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
               fi
-            done < <(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            done < <(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.id)\t\(.name)"')
 
-            gh release upload "$tag" "$dir/latest.yml" --repo "$GITHUB_REPOSITORY"
+            gh release upload "$tag" "$dir/latest.yml" --repo "$GITHUB_REPOSITORY" --clobber
 
-            local base="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
+            local remote local_size
+            remote="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq ".assets[] | select(.name == \"$installer\") | .size")"
+            local_size="$(stat -c%s "$dir/$installer")"
+            [ "$remote" = "$local_size" ] || { echo "Installer size mismatch: $remote vs $local_size"; exit 1; }
+
+            local base_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
             local attempt
             for attempt in 1 2 3 4 5 6 7 8 9 10; do
-              if curl -fsSL "$base/latest.yml?noCache=$(date +%s)" -o "$WORK/served.yml" && cmp -s "$dir/latest.yml" "$WORK/served.yml"; then
+              if curl -fsSL "$base_url/latest.yml?noCache=$(date +%s)" -o "$WORK/served.yml" && cmp -s "$dir/latest.yml" "$WORK/served.yml"; then
                 break
               fi
               if [ "$attempt" = "10" ]; then
@@ -106,12 +108,7 @@ jobs:
               fi
               sleep 3
             done
-            curl -fsSLI "$base/$installer" > "$WORK/head.txt"
-            local remote local_size
-            remote="$(grep -i '^content-length:' "$WORK/head.txt" | tail -1 | tr -dc '0-9')"
-            local_size="$(stat -c%s "$dir/$installer")"
-            [ "$remote" = "$local_size" ] || { echo "Installer size mismatch: $remote vs $local_size"; exit 1; }
-            echo "Published $tag: $installer ($local_size bytes)"
+            echo "Published $tag: $installer ($local_size bytes; manifest matches)"
           }
 
           if [ -n "$ELECTRON_VERSION" ]; then
